@@ -1,0 +1,48 @@
+{
+  "engine": "qflash",
+  "model": "Qwen3.8-Flash-Next-Uncensored-MLX-Serve-mixed-4-8bit",
+  "ctx_32k": {
+    "prompt_tokens": 32240,
+    "cached_tokens": 0,
+    "new_tokens": 32240,
+    "completion_tokens": 140,
+    "ttft_ms": 156646.8,
+    "prefill_tps": 205.8,
+    "decode_tps": 56.53,
+    "ms_per_tok": 17.69
+  },
+  "ctx_64k": {
+    "prompt_tokens": 65375,
+    "cached_tokens": 32233,
+    "new_tokens": 33142,
+    "completion_tokens": 140,
+    "ttft_ms": 168108.1,
+    "prefill_tps": 197.1,
+    "decode_tps": 52.4,
+    "ms_per_tok": 19.08
+  },
+  "ctx_120k": {
+    "prompt_tokens": 122812,
+    "cached_tokens": 65368,
+    "new_tokens": 57444,
+    "completion_tokens": 109,
+    "ttft_ms": 297881.5,
+    "prefill_tps": 192.8,
+    "decode_tps": 57.78,
+    "ms_per_tok": 17.31
+  },
+  "ctx_120k_cached": {
+    "prompt_tokens": 122965,
+    "cached_tokens": 122805,
+    "new_tokens": 160,
+    "completion_tokens": 114,
+    "ttft_ms": 1053.7,
+    "prefill_tps": 151.8,
+    "decode_tps": 59.49,
+    "ms_per_tok": 16.81
+  },
+  "memory_120k": {
+    "rss_gb": 68.36,
+    "phys_footprint_gb": 74.0
+  }
+}

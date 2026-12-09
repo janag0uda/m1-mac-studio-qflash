@@ -1,0 +1,11 @@
+# Compiled binaries & macOS app bundle (rebuild locally with `make` and `./macos/build_app.sh`)
+qflash
+QFlash.app/
+*.o
+*.metallib
+
+# Python / macOS cruft
+__pycache__/
+*.pyc
+.DS_Store
+*.log
