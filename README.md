@@ -10,15 +10,43 @@ A single-purpose, zero-dependency C++ / Objective-C++ / Apple Metal inference en
 
 ---
 
-## Headline Results (`qflash` vs `mlx-serve 26.8.11`)
+## Headline Results (`qflash v2` vs `MTPLX 2.13.3` vs `mlx-serve 26.8.11` vs `Splash 1.8.0`)
 
-Both engines were benchmarked apples-to-apples on the **exact same M1 Ultra Mac Studio (128 GB unified memory)**, the **exact same model checkpoint** (`Qwen3.8-Flash-Next-Uncensored-MLX-Serve-mixed-4-8bit`), `temperature=0.0`, identical OpenAI SSE prompts, and clean RAM per run.
+All engines were benchmarked apples-to-apples on the **exact same M1 Ultra Mac Studio (128 GB unified memory, zero swap)** using identical OpenAI SSE prompts (`bench_compare.py`, `temperature=0.0`). `qflash` and `mlx-serve` ran the exact same `Qwen3.8-Flash-Next-Uncensored-MLX-Serve-mixed-4-8bit` checkpoint (74.4 GB resident); `MTPLX 2.13.3` ran its footprint-matched `Youssofal/Qwen3.8-Flash-Next-MTPLX-Bare-Speed` pack (74.3 GB resident).
 
-*(Note: Among other local Mac engines checked — `mlx-lm`, `oMLX`, `Ollama`, and `LM Studio` — none currently support Qwen3.8-Flash-Next's `qwen4_exp` architecture and `ngram_table.bin`, making `mlx-serve` the only head-to-head baseline.)*
+*(Note on other Mac engines checked on M1 Ultra: **`Splash 1.8.0`** (`incoai/splash`) hard-requires Apple GPU family 9+ / M3 or newer and refuses to start on M1 Ultra with `apple_gpu_family_9_required`; `mlx-lm`, `oMLX`, `Ollama`, and `LM Studio` do not support Qwen3.8-Flash-Next's `qwen4_exp` architecture + `ngram_table.bin`.)*
 
-### 128K Max-Context Benchmark (`--max-seq 131072` / `--ctx-size 131072`)
+### Everyday Coding & Agent Benchmark (`bench_compare.py`, 128K context)
 
-At 120K context, **QFlash sweeps all 4 metrics** — decode speed, cached Time-To-First-Token (TTFT), long-context prefill speed, and unified memory footprint:
+| Workload / Metric | **`qflash v2`** *(Current)* | `qflash v1` *(Base)* | `MTPLX 2.13.3` | `mlx-serve 26.8.11` | `Splash 1.8.0` | `qflash v2` Lead |
+|---|---:|---:|---:|---:|---:|---:|
+| **Short Coding Warm Decode** | **73.17 tok/s** (13.7 ms/tok) | 70.95 tok/s | 42.02 tok/s | 35.23 tok/s | M3+ only | **1.74× vs MTPLX · 2.08× vs mlx-serve** |
+| **Short Coding Cold Decode** | **69.30 tok/s** (14.4 ms/tok) | 67.18 tok/s | 40.32 tok/s | 34.50 tok/s | M3+ only | **1.72× vs MTPLX · 2.01× vs mlx-serve** |
+| **Sampled Coding Decode (`temp>0`)** | **65.94 tok/s** *(t=0.7, 83% acc)* | Greedy only | 40.81 tok/s *(t=1.0)* | ~35 tok/s | M3+ only | **1.62× vs MTPLX (exact MTP sampling)** |
+| **4.5K Agent Cold Prefill** | **320.6 tok/s** (13.80 s) | 218.9 tok/s (20.22 s) | **437.4 tok/s** (10.75 s) | 319.0 tok/s (13.59 s) | M3+ only | **+46.5% vs v1** (matches mlx-serve) |
+| **4.5K Agent Cold Decode** | **65.32 tok/s** | 63.83 tok/s | 14.43 tok/s | 31.64 tok/s | M3+ only | **2.06× vs mlx-serve · 4.53× vs MTPLX** |
+| **4.5K Agent Turn 2 (Cached TTFT)** | **649.0 ms** | 605.4 ms | 985.6 ms | 1,223.2 ms | M3+ only | **1.52× vs MTPLX · 1.88× vs mlx-serve** |
+| **4.5K Agent Turn 2 Decode** | **70.02 tok/s** (97.4% acc) | 61.86 tok/s | 31.54 tok/s | 30.60 tok/s | M3+ only | **2.22× vs MTPLX · 2.29× vs mlx-serve** |
+| **4.4K `/new` Shared Sys Prompt TTFT** | 305.0 ms | 284.4 ms | **229.8 ms** | 554.4 ms | M3+ only | **1.82× faster than mlx-serve** |
+| **4.4K `/new` Shared Sys Decode** | **60.21 tok/s** | 58.86 tok/s | 28.86 tok/s | 31.22 tok/s | M3+ only | **2.09× vs MTPLX · 1.93× vs mlx-serve** |
+| **7K Cold QSA Prefill** | **332.5 tok/s** (21.55 s) | 219.0 tok/s (32.72 s) | **474.7 tok/s** (14.55 s) | 441.0 tok/s (15.66 s) | M3+ only | **+51.8% vs v1** (−11.2 s) |
+| **7K Cold QSA Decode** | **52.35 tok/s** | 49.52 tok/s | 27.41 tok/s | 31.06 tok/s | M3+ only | **1.91× vs MTPLX · 1.69× vs mlx-serve** |
+| **Peak Memory (`phys_footprint`)** | 74.0 GB *(128K)* | 73.0 GB *(128K)* | 71.0 GB *(128K)* | **70.0 GB** *(32K)* | M3+ only | All within 4 GB |
+
+#### QFlash v2 Kernel-Level Prefill Speedups (`--profile`, normalized per 512 tokens)
+
+| Kernel Stage (all 48 layers) | `qflash v1` (4×`M=128`) | **`qflash v2`** (`M=512`) | Speedup |
+|---|---:|---:|---:|
+| **DeltaNet Recurrence (×36)** *(Splash-inspired 384-TG scan)* | 262.6 ms | **56.4 ms** | **4.66× faster** |
+| **Hyper-Connection Pre-Mix (×97)** *(`BM=64` AMX)* | 256.5 ms | **146.3 ms** | **1.75× faster** |
+| **MoE Shared Expert AMX (×48)** *(`BM=64` AMX)* | 73.6 ms | **45.9 ms** | **1.60× faster** |
+| **FullAttn Projections (×12)** *(`BM=64` AMX)* | 111.6 ms | **92.8 ms** | **1.20× faster** |
+| **DeltaNet Projections (×36)** *(`BM=64` AMX)* | 337.6 ms | **310.8 ms** | **1.09× faster** |
+| **Sum of GPU Prefill Kernels** | 310.6 tok/s | **413.6 tok/s** | **1.33× faster** |
+
+### 128K Max-Context Scaling Benchmark (`--max-seq 131072` / `--ctx-size 131072`)
+
+At 120K context, **QFlash sweeps all 4 metrics** — decode speed, cached Time-To-First-Token (TTFT), long-context prefill speed, and unified memory footprint *(baseline `v1` 128K sweep; `v2` further improves prefill by ~1.5×)*:
 
 | Benchmark Stage | `qflash` (Custom Metal) | `mlx-serve 26.8.11` | QFlash Advantage |
 |---|---:|---:|---:|
@@ -33,18 +61,7 @@ At 120K context, **QFlash sweeps all 4 metrics** — decode speed, cached Time-T
 | **Peak Memory @ ~120K** | **74.0 GB** `phys_footprint` | 79.0 GB `phys_footprint` | **−5.0 GB leaner** |
 | **Total 32K → 120K Suite** | **10m 49s** | 12m 21s | **92 s faster** |
 
-### 32K Everyday Coding & Agent Benchmark
-
-| Workload | `qflash` (Custom Metal) | `mlx-serve 26.8.11` | QFlash Advantage |
-|---|---:|---:|---:|
-| **Short Coding Prompt Decode** | **70.9 tok/s** (14.1 ms/tok) | 35.2 tok/s (28.4 ms/tok) | **2.01× faster** |
-| **4.5K Agent Turn 2 (Cached TTFT)** | **613.7 ms** | 1,223.2 ms | **1.99× faster** |
-| **4.5K Agent Turn 2 Decode** | **69.3 tok/s** | 30.6 tok/s | **2.26× faster** |
-| **4.4K New Question (Shared System Prompt)** | **282.8 ms** TTFT | 554.4 ms TTFT | **1.96× faster** |
-| **7K Cold Prefill** | 221.0 tok/s | 441.0 tok/s | 0.50× *(cold short ctx only)* |
-| **Peak Memory @ 32K** | **69.0 GB** `phys_footprint` | 70.0 GB `phys_footprint` | **−1.0 GB leaner** |
-
-Raw JSON logs for every run are checked into [`benchmarks/`](benchmarks/).
+Raw JSON logs for every run (`qflash v1`, `qflash v2`, `MTPLX 2.13.3`, and `mlx-serve`) are checked into [`benchmarks/`](benchmarks/).
 
 ![QFlash 128K Max-Context Benchmark Dashboard](assets/dashboard-128k.png)
 
@@ -96,6 +113,15 @@ Instead of relying on a general-purpose framework that has to support hundreds o
 ### Step 7: Built-in OpenAI Server, Tool Calling, Native Mac App & Tailscale Access
 - **What we did:** Added a standalone C++ HTTP/SSE server (`src/http_server.hpp`) with full OpenAI `/v1/chat/completions` streaming, `<think>` → `reasoning_content` splitting, Qwen3.8 XML `<tool_call>` parsing (for agentic CLI tools like `pi`), a native SwiftUI Mac chat app (`macos/QFlashApp.swift`), a Tailscale-only TCP proxy (`tailscale_proxy.py`), and two animated zero-scroll benchmark dashboards (`showcase-128k.html` & `showcase.html`).
 
+### Step 8: `v2` Prefill Acceleration (+52%), Splash-Inspired 384-TG GDN Scan & Exact MTP Sampling
+- **The bottleneck:** Head-to-head benchmarking against `MTPLX 2.13.3` and `mlx-serve` showed `qflash` leading decode by ~2× (`71` vs `42` / `35 tok/s`), but trailing on cold short-context prefill (`219` vs `475` / `441 tok/s`) due to `MAX_BATCH=128` expert thrashing, `BM=32` dense QGEMM, and a 48-TG DeltaNet kernel that reloaded SSM state from DRAM every 8 tokens.
+- **What we did:**
+  - **Splash-inspired 384-TG Register-Resident GDN Scan (`deltanet_prefill_prep/scan/norm_gate`):** Adapted the register-resident scan geometry from `incoai/splash` to M1 Ultra Metal 3.0 — 8 row-blocks per head (**384 TGs**), holding 16 state rows in `float4[4]` registers for the entire chunk with 16-token SRAM staging + register prefetch (**4.66× faster** DeltaNet prefill: `262.6 ms → 56.4 ms` per 512 tokens).
+  - **`MAX_BATCH=512` + `ExpertTile16` AMX MoE (`moe_group_experts16`, `moe_routed_amx16_gu/down`):** Reuses every dequantized expert weight tile across up to 16 tokens (~3.6× fewer expert DRAM reads per token) with fast-skip on sparse tails.
+  - **`BM=64 × BN=32` AMX Dense Prefill GEMM (`qgemm_prefill_sgmm64`):** Cuts dense projection DRAM weight reads in half (HC Pre-Mix **1.75× faster**, MoE Shared **1.60× faster**).
+  - **Exact MTP Speculative Sampling & API Polish:** Added `temperature`, `top_p`, `top_k`, and `seed` with mathematically exact speculative rejection sampling (**65.94 tok/s** at `temp=0.7`, `83.1%` MTP acceptance — **1.62× faster** than MTPLX's sampled path, zero overhead on `temp=0` greedy), fixed `finish_reason: "length"` at `max_tokens`, and raised the default server context window to **128K (`131072`)**.
+- **The gain:** Cold 4.5K prefill jumped **+46.5%** (`20.2 s → 13.8 s`), cold 7K prefill jumped **+51.8%** (`32.7 s → 21.5 s`), and warm coding decode rose to **73.17 tok/s**.
+
 ---
 
 ## Complete Setup Guide
@@ -140,19 +166,19 @@ Run a quick single-prompt test from the terminal:
 ```
 Useful CLI flags:
 - `--model <dir>` — Path to model directory
-- `--max-seq <N>` — Context window size (default `16384` CLI / `32768` server; use `131072` for full 128K)
+- `--max-seq <N>` — Context window size (default `16384` CLI / `131072` server)
 - `--mtp <0..4>` — Speculative lookahead depth (default `3`; `0` disables MTP)
 - `--warm` — Warm up GPU pipelines before timing
 - `--no-engram` — Disable SSD Engram lookup (for debugging)
 
 ### 5. Run the OpenAI-Compatible API Server
-Start the local inference server (bound safely to `127.0.0.1:8080`):
+Start the local inference server (bound safely to `127.0.0.1:8080`, defaults to 128K context):
 ```bash
-# Everyday 32K context (~69 GB RAM)
-./qflash --serve --port 8080 --mtp 3 --max-seq 32768
+# Default full 128K context (~74 GB RAM)
+./qflash --serve --port 8080 --mtp 3
 
-# Or full 128K max context (~74 GB RAM)
-./qflash --serve --port 8080 --mtp 3 --max-seq 131072
+# Or smaller 32K context (~69 GB RAM)
+./qflash --serve --port 8080 --mtp 3 --max-seq 32768
 ```
 Check server health once it prints `READY`:
 ```bash
