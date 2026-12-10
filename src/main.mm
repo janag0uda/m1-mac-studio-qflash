@@ -72,7 +72,7 @@ int main(int argc, char** argv) {
         scfg.model_dir = model_dir;
         scfg.kernel_dir = kernel_dir;
         scfg.showcase_path = showcase_path;
-        scfg.max_seq = max_seq_set ? max_seq : 32768;
+        scfg.max_seq = max_seq_set ? max_seq : 131072;
         scfg.default_mtp_k = mtp_k;
         scfg.warm = true;
         scfg.no_engram = no_engram;

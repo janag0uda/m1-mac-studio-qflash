@@ -224,7 +224,7 @@ struct ServerConfig {
     std::string model_dir;
     std::string kernel_dir;
     std::string showcase_path = "showcase.html";
-    int max_seq = 32768;
+    int max_seq = 131072;
     int default_mtp_k = 3;
     bool warm = true;
     bool no_engram = false;
@@ -497,6 +497,10 @@ class HttpServer {
             return (req.contains(k) && (req[k].type == JsonValue::Int || req[k].type == JsonValue::Double))
                    ? (int)req[k].as_int(def) : def;
         };
+        auto get_float = [&](const char* k, float def) -> float {
+            return (req.contains(k) && (req[k].type == JsonValue::Int || req[k].type == JsonValue::Double))
+                   ? (float)req[k].as_double(def) : def;
+        };
 
         bool stream = get_bool("stream", false);
         int max_tokens = get_int("max_tokens", get_int("max_completion_tokens", 2048));
@@ -505,6 +509,17 @@ class HttpServer {
         int mtp_k = get_int("mtp_k", cfg_.default_mtp_k);
         if (mtp_k < 0) mtp_k = 0;
         if (mtp_k > 4) mtp_k = 4;
+
+        SamplingParams sampling;
+        sampling.temperature = get_float("temperature", 0.0f);
+        if (sampling.temperature < 0.0f) sampling.temperature = 0.0f;
+        sampling.top_p = get_float("top_p", 1.0f);
+        if (sampling.top_p <= 0.0f || sampling.top_p > 1.0f) sampling.top_p = 1.0f;
+        sampling.top_k = get_int("top_k", 0);
+        if (sampling.top_k < 0) sampling.top_k = 0;
+        if (req.contains("seed") && (req["seed"].type == JsonValue::Int || req["seed"].type == JsonValue::Double)) {
+            sampling.seed = (uint64_t)req["seed"].as_int(0);
+        }
 
         std::string reasoning_effort = "medium";
         if (req.contains("reasoning_effort") && req["reasoning_effort"].is_str()) {
@@ -561,7 +576,7 @@ class HttpServer {
         }
 
         auto tp0 = Clock::now();
-        PrefillResult pf = engine_.prefill_cached(ids, checkpoint_hints);
+        PrefillResult pf = engine_.prefill_cached(ids, checkpoint_hints, sampling);
         int32_t first_tok = pf.first_token;
         auto tp1 = Clock::now();
         double prefill_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
@@ -715,7 +730,8 @@ class HttpServer {
                         return false;
                     }
                     return true;
-                });
+                },
+                sampling);
         }
         auto td1 = Clock::now();
 
@@ -755,7 +771,10 @@ class HttpServer {
                  ms.rounds > 0 ? ms.rollback_ms / ms.rounds : 0.0,
                  (unsigned long long)eg_hits_req, (unsigned long long)eg_miss_req);
 
-        const char* finish_reason = parsed_tools.empty() ? "stop" : "tool_calls";
+        bool hit_stop = first_is_stop || ms.hit_eos;
+        const char* finish_reason = !parsed_tools.empty()
+            ? "tool_calls"
+            : ((!hit_stop && emitted_tokens >= max_tokens) ? "length" : "stop");
         fprintf(stderr, "[qflash-http] %zu prompt (%d cached, %d new) -> %d gen (%zu tools) | prefill %.1f tok/s (%.0f ms) | decode %.2f tok/s | MTP-K=%d acc=%.1f%% (%.2f tok/rd)\n",
                 ids.size(), pf.cached_tokens, pf.computed_tokens, emitted_tokens, parsed_tools.size(), prefill_tps, prefill_ms, decode_tps, mtp_k, mtp_acc_pct, avg_tok_rd);
 

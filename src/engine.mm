@@ -3,9 +3,11 @@
 #import <Metal/Metal.h>
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <random>
 #include <vector>
 
 namespace qflash {
@@ -48,8 +50,112 @@ struct FullAttnLayerState {
     id<MTLBuffer> blk_k_cache; // [max_seq/4, 128] FP16
 };
 
-static constexpr int MAX_BATCH = 128;
+static constexpr int MAX_BATCH = 512;
 static constexpr int MAX_MTP_M = 8; // up to K=7 draft tokens -> M=8 verify!
+
+// Exact fast CPU sampler over unified-memory FP32 logits (supports temperature, top_k, top_p,
+// and exact residual resampling excluding a rejected MTP draft token!).
+struct SampleOutcome {
+    int32_t token = 0;
+    float probe_prob = 0.0f;
+};
+
+static SampleOutcome sample_from_logits(const float* logits,
+                                        int V,
+                                        const SamplingParams& sp,
+                                        std::mt19937_64& rng,
+                                        int32_t exclude_tok = -1,
+                                        int32_t probe_tok = -1)
+{
+    SampleOutcome out;
+    if (V <= 0) return out;
+    float max_l = -1e30f;
+    int best_id = 0;
+    for (int i = 0; i < V; ++i) {
+        if (i == exclude_tok) continue;
+        float v = logits[i];
+        if (v > max_l) { max_l = v; best_id = i; }
+    }
+    if (sp.temperature <= 0.0f) {
+        out.token = best_id;
+        out.probe_prob = (probe_tok == best_id) ? 1.0f : 0.0f;
+        return out;
+    }
+
+    float inv_t = 1.0f / sp.temperature;
+    // Prune logits whose exp((v - max_l)/T) < ~1.5e-8 (zero practical probability mass)
+    float cutoff = max_l - 18.0f * sp.temperature;
+    struct Cand { int32_t id; float val; };
+    std::vector<Cand> cands;
+    cands.reserve(256);
+    for (int i = 0; i < V; ++i) {
+        if (i == exclude_tok) continue;
+        float v = logits[i];
+        if (v >= cutoff) cands.push_back({i, v});
+    }
+    if (cands.empty()) {
+        out.token = best_id;
+        out.probe_prob = (probe_tok == best_id) ? 1.0f : 0.0f;
+        return out;
+    }
+
+    int k_limit = (sp.top_k > 0 && sp.top_k < (int)cands.size()) ? sp.top_k : (int)cands.size();
+    if (k_limit < (int)cands.size()) {
+        std::nth_element(cands.begin(), cands.begin() + k_limit, cands.end(),
+                         [](const Cand& a, const Cand& b) { return a.val > b.val; });
+        cands.resize((size_t)k_limit);
+    }
+    std::sort(cands.begin(), cands.end(),
+              [](const Cand& a, const Cand& b) { return a.val > b.val; });
+
+    double sum = 0.0;
+    for (auto& c : cands) {
+        double p = std::exp((double)(c.val - max_l) * (double)inv_t);
+        c.val = (float)p;
+        sum += p;
+    }
+    if (sum <= 0.0) {
+        out.token = cands[0].id;
+        out.probe_prob = (probe_tok == out.token) ? 1.0f : 0.0f;
+        return out;
+    }
+
+    // Apply top_p nucleus truncation if < 1.0
+    size_t keep = cands.size();
+    if (sp.top_p > 0.0f && sp.top_p < 1.0f) {
+        double cum = 0.0;
+        double thresh = (double)sp.top_p * sum;
+        keep = 0;
+        for (size_t i = 0; i < cands.size(); ++i) {
+            cum += (double)cands[i].val;
+            keep = i + 1;
+            if (cum >= thresh) break;
+        }
+        sum = cum;
+    }
+
+    if (probe_tok >= 0) {
+        for (size_t i = 0; i < keep; ++i) {
+            if (cands[i].id == probe_tok) {
+                out.probe_prob = (float)((double)cands[i].val / sum);
+                break;
+            }
+        }
+    }
+
+    std::uniform_real_distribution<double> dist(0.0, sum);
+    double r = dist(rng);
+    double acc = 0.0;
+    out.token = cands[keep - 1].id;
+    for (size_t i = 0; i < keep; ++i) {
+        acc += (double)cands[i].val;
+        if (r <= acc) {
+            out.token = cands[i].id;
+            break;
+        }
+    }
+    return out;
+}
 
 struct QFlashEngine::Impl {
     id<MTLDevice> device = nil;
@@ -101,10 +207,14 @@ struct QFlashEngine::Impl {
     id<MTLComputePipelineState> pso_hc_up_reduce_epilogue = nil;
     id<MTLComputePipelineState> pso_qgemm_batch = nil;
     id<MTLComputePipelineState> pso_qgemm_prefill_sgmm = nil;
+    id<MTLComputePipelineState> pso_qgemm_prefill_sgmm64 = nil;
     id<MTLComputePipelineState> pso_qgemm_multi4_batch = nil;
     id<MTLComputePipelineState> pso_ple_batch = nil;
     id<MTLComputePipelineState> pso_dn_conv1d_batch = nil;
     id<MTLComputePipelineState> pso_dn_rec_batch = nil;
+    id<MTLComputePipelineState> pso_dn_prefill_prep = nil;
+    id<MTLComputePipelineState> pso_dn_prefill_scan = nil;
+    id<MTLComputePipelineState> pso_dn_prefill_norm_gate = nil;
     id<MTLComputePipelineState> pso_attn_prep_q_batch = nil;
     id<MTLComputePipelineState> pso_attn_prep_kv_batch = nil;
     id<MTLComputePipelineState> pso_qsa_batch = nil;
@@ -118,10 +228,13 @@ struct QFlashEngine::Impl {
     id<MTLComputePipelineState> pso_swiglu_batch = nil;
     id<MTLComputePipelineState> pso_moe_group_experts = nil;
     id<MTLComputePipelineState> pso_moe_group_experts8 = nil;
+    id<MTLComputePipelineState> pso_moe_group_experts16 = nil;
     id<MTLComputePipelineState> pso_moe_routed_grouped_gu = nil;
     id<MTLComputePipelineState> pso_moe_routed_grouped_down = nil;
     id<MTLComputePipelineState> pso_moe_routed_amx_gu = nil;
     id<MTLComputePipelineState> pso_moe_routed_amx_down = nil;
+    id<MTLComputePipelineState> pso_moe_routed_amx16_gu = nil;
+    id<MTLComputePipelineState> pso_moe_routed_amx16_down = nil;
     id<MTLComputePipelineState> pso_moe_reduce_hc_batch = nil;
     id<MTLComputePipelineState> pso_moe_routed10_gu_batch = nil;
     id<MTLComputePipelineState> pso_moe_down_hc_batch = nil;
@@ -195,6 +308,7 @@ struct QFlashEngine::Impl {
     id<MTLBuffer> buf_moe_dedup = nil;    // [MAX_BATCH / 4] DedupTile
 
     id<MTLBuffer> buf_lm_logits = nil;
+    id<MTLBuffer> buf_lm_logits_batch = nil; // [MAX_MTP_M, vocab_size] FP32 (only written when sampling!)
     id<MTLBuffer> buf_lm_blk_val = nil;  // [MAX_MTP_M, ceil(V/16)] FP32
     id<MTLBuffer> buf_lm_blk_idx = nil;  // [MAX_MTP_M, ceil(V/16)] U32
     id<MTLBuffer> buf_lm_out_tok = nil;  // [MAX_MTP_M] U32
@@ -383,6 +497,22 @@ struct QFlashEngine::Impl {
                          uint32_t op_mode)
     {
         uint32_t N = (uint32_t)w.out_dim, K = (uint32_t)w.in_dim, bits = (uint32_t)w.bits;
+        if (M >= 48 && N >= 256 && (K % 64) == 0) {
+            [enc setComputePipelineState:pso_qgemm_prefill_sgmm64];
+            [enc setBuffer:x offset:0 atIndex:0];
+            [enc setBuffer:w.w_buf offset:w.w_off atIndex:1];
+            [enc setBuffer:w.s_buf offset:w.s_off atIndex:2];
+            [enc setBuffer:w.b_buf offset:w.b_off atIndex:3];
+            [enc setBuffer:out offset:0 atIndex:4];
+            [enc setBuffer:(inject_w ? inject_w : buf_hc_inj_part) offset:0 atIndex:5];
+            [enc setBytes:&N length:4 atIndex:6];
+            [enc setBytes:&K length:4 atIndex:7];
+            [enc setBytes:&M length:4 atIndex:8];
+            [enc setBytes:&bits length:4 atIndex:9];
+            [enc setBytes:&op_mode length:4 atIndex:10];
+            [enc dispatchThreadgroups:MTLSizeMake((N + 31) / 32, (M + 63) / 64, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            return;
+        }
         if (M >= 16 && N >= 256 && (K % 64) == 0) {
             [enc setComputePipelineState:pso_qgemm_prefill_sgmm];
             [enc setBuffer:x offset:0 atIndex:0];
@@ -856,21 +986,48 @@ struct QFlashEngine::Impl {
                 [enc setBytes:&M length:4 atIndex:5];
                 [enc dispatchThreadgroups:MTLSizeMake(C / 256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-                uint32_t replay_only = 0;
-                [enc setComputePipelineState:pso_dn_rec_batch];
-                [enc setBuffer:buf_dn_conv offset:0 atIndex:0];
-                [enc setBuffer:buf_dn_z offset:0 atIndex:1];
-                [enc setBuffer:a_dst offset:0 atIndex:2];
-                [enc setBuffer:b_dst offset:0 atIndex:3];
-                [enc setBuffer:dn.A_log.buf offset:dn.A_log.off atIndex:4];
-                [enc setBuffer:dn.dt_bias.buf offset:dn.dt_bias.off atIndex:5];
-                [enc setBuffer:dn.norm_weight.buf offset:dn.norm_weight.off atIndex:6];
-                [enc setBuffer:st.ssm_state offset:0 atIndex:7];
-                [enc setBuffer:buf_dn_out offset:0 atIndex:8];
-                [enc setBytes:&eps length:4 atIndex:9];
-                [enc setBytes:&M length:4 atIndex:10];
-                [enc setBytes:&replay_only length:4 atIndex:11];
-                [enc dispatchThreadgroups:MTLSizeMake(48, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                if (M >= 16 && !save_for_mtp_rollback) {
+                    // Splash-inspired multi-TG (384 TGs) register-resident GDN prefill scan!
+                    [enc setComputePipelineState:pso_dn_prefill_prep];
+                    [enc setBuffer:buf_dn_conv offset:0 atIndex:0];
+                    [enc setBuffer:a_dst offset:0 atIndex:1];
+                    [enc setBuffer:b_dst offset:0 atIndex:2];
+                    [enc setBuffer:dn.A_log.buf offset:dn.A_log.off atIndex:3];
+                    [enc setBuffer:dn.dt_bias.buf offset:dn.dt_bias.off atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake(16, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                    [enc setComputePipelineState:pso_dn_prefill_scan];
+                    [enc setBuffer:buf_dn_conv offset:0 atIndex:0];
+                    [enc setBuffer:a_dst offset:0 atIndex:1];
+                    [enc setBuffer:b_dst offset:0 atIndex:2];
+                    [enc setBuffer:st.ssm_state offset:0 atIndex:3];
+                    [enc setBuffer:buf_dn_out offset:0 atIndex:4];
+                    [enc setBytes:&M length:4 atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake(48 * 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                    [enc setComputePipelineState:pso_dn_prefill_norm_gate];
+                    [enc setBuffer:buf_dn_out offset:0 atIndex:0];
+                    [enc setBuffer:buf_dn_z offset:0 atIndex:1];
+                    [enc setBuffer:dn.norm_weight.buf offset:dn.norm_weight.off atIndex:2];
+                    [enc setBytes:&eps length:4 atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(48, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                } else {
+                    uint32_t replay_only = 0;
+                    [enc setComputePipelineState:pso_dn_rec_batch];
+                    [enc setBuffer:buf_dn_conv offset:0 atIndex:0];
+                    [enc setBuffer:buf_dn_z offset:0 atIndex:1];
+                    [enc setBuffer:a_dst offset:0 atIndex:2];
+                    [enc setBuffer:b_dst offset:0 atIndex:3];
+                    [enc setBuffer:dn.A_log.buf offset:dn.A_log.off atIndex:4];
+                    [enc setBuffer:dn.dt_bias.buf offset:dn.dt_bias.off atIndex:5];
+                    [enc setBuffer:dn.norm_weight.buf offset:dn.norm_weight.off atIndex:6];
+                    [enc setBuffer:st.ssm_state offset:0 atIndex:7];
+                    [enc setBuffer:buf_dn_out offset:0 atIndex:8];
+                    [enc setBytes:&eps length:4 atIndex:9];
+                    [enc setBytes:&M length:4 atIndex:10];
+                    [enc setBytes:&replay_only length:4 atIndex:11];
+                    [enc dispatchThreadgroups:MTLSizeMake(48, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                }
 
                 enc_qgemm_batch(enc, buf_dn_out, dn.out_proj, buf_hc_state, buf_hc_inj_part, M, 2);
             } else {
@@ -988,7 +1145,7 @@ struct QFlashEngine::Impl {
                 [enc dispatchThreads:MTLSizeMake(n_sh, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 enc_qgemm_batch(enc, buf_moe_sh_act, moe.shared_down, buf_moe_sh_out, nil, M, 0);
 
-                [enc setComputePipelineState:pso_moe_group_experts8];
+                [enc setComputePipelineState:pso_moe_group_experts16];
                 [enc setBuffer:buf_moe_top_idx offset:0 atIndex:0];
                 [enc setBuffer:buf_moe_tiles   offset:0 atIndex:1];
                 [enc setBuffer:buf_moe_ind_gu  offset:0 atIndex:2];
@@ -996,7 +1153,7 @@ struct QFlashEngine::Impl {
                 [enc setBytes:&M length:4 atIndex:4];
                 [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-                [enc setComputePipelineState:pso_moe_routed_amx_gu];
+                [enc setComputePipelineState:pso_moe_routed_amx16_gu];
                 [enc setBuffer:buf_hc_mixed offset:0 atIndex:0];
                 [enc setBuffer:buf_moe_tiles offset:0 atIndex:1];
                 [enc setBuffer:moe.switch_gate.w_buf offset:moe.switch_gate.w_off atIndex:2];
@@ -1008,7 +1165,7 @@ struct QFlashEngine::Impl {
                 [enc setBuffer:buf_moe_act offset:0 atIndex:8];
                 [enc dispatchThreadgroupsWithIndirectBuffer:buf_moe_ind_gu indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-                [enc setComputePipelineState:pso_moe_routed_amx_down];
+                [enc setComputePipelineState:pso_moe_routed_amx16_down];
                 [enc setBuffer:buf_moe_act offset:0 atIndex:0];
                 [enc setBuffer:buf_moe_tiles offset:0 atIndex:1];
                 [enc setBuffer:buf_moe_top_w offset:0 atIndex:2];
@@ -1080,12 +1237,13 @@ struct QFlashEngine::Impl {
             }
         }
 
-        if (logits_mode == 1) {
+        if (logits_mode == 1 || logits_mode == 4) {
             // Prefill end: final HC + LM-head on ONLY last token (M - 1)
+            // logits_mode == 4 also saves full FP32 logits for temperature/top_p/top_k sampling!
             enc_hc_pre_batch(enc, weights.final_hc_mixer, M, false);
             uint32_t V = (uint32_t)cfg.vocab_size;
             uint32_t n_blks = (V + 31) / 32;
-            uint32_t save_l = 0;
+            uint32_t save_l = (logits_mode == 4) ? 1u : 0u;
             uint64_t last_off = (uint64_t)(M - 1) * D * sizeof(float);
 
             [enc setComputePipelineState:pso_lm_stage1_q8];
@@ -1107,11 +1265,13 @@ struct QFlashEngine::Impl {
             [enc setBuffer:buf_lm_out_val offset:0 atIndex:3];
             [enc setBytes:&n_blks length:4 atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        } else if (logits_mode == 2) {
+        } else if (logits_mode == 2 || logits_mode == 3) {
             // MTP verify (M <= 8): final HC + batched LM-head (reads 675 MB ONCE for all M tokens!)
+            // logits_mode == 3 also writes full FP32 logits for exact MTP rejection sampling!
             enc_hc_pre_batch(enc, weights.final_hc_mixer, M, false);
             uint32_t V = (uint32_t)cfg.vocab_size;
             uint32_t n_blks = (V + 15) / 16;
+            uint32_t save_l = (logits_mode == 3) ? 1u : 0u;
 
             [enc setComputePipelineState:pso_lm_batch_s1_q8];
             [enc setBuffer:buf_hc_mixed offset:0 atIndex:0];
@@ -1123,6 +1283,8 @@ struct QFlashEngine::Impl {
             [enc setBytes:&V length:4 atIndex:6];
             [enc setBytes:&M length:4 atIndex:7];
             [enc setBytes:&n_blks length:4 atIndex:8];
+            [enc setBuffer:buf_lm_logits_batch offset:0 atIndex:9];
+            [enc setBytes:&save_l length:4 atIndex:10];
             [enc dispatchThreadgroups:MTLSizeMake(n_blks, (M + 3) / 4, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
             [enc setComputePipelineState:pso_lm_batch_s2];
@@ -1478,31 +1640,41 @@ struct QFlashEngine::Impl {
         [enc setBytes:&eps length:4 atIndex:4];
         [enc dispatchThreadgroups:MTLSizeMake(4, count, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-        uint32_t bits_dn = (uint32_t)hc.input_mix_down.bits;
-        [enc setComputePipelineState:pso_hc_mix_down_batch];
-        [enc setBuffer:buf_hc_normed offset:0 atIndex:0];
-        [enc setBuffer:hc.input_mix_down.w_buf offset:hc.input_mix_down.w_off atIndex:1];
-        [enc setBuffer:hc.input_mix_down.s_buf offset:hc.input_mix_down.s_off atIndex:2];
-        [enc setBuffer:hc.input_mix_down.b_buf offset:hc.input_mix_down.b_off atIndex:3];
-        [enc setBuffer:hc.hc_norm.buf offset:hc.hc_norm.off atIndex:4];
-        [enc setBuffer:buf_hc_lowrank offset:0 atIndex:5];
-        [enc setBuffer:buf_hc_inj_part offset:0 atIndex:6];
-        [enc setBytes:&count length:4 atIndex:7];
-        [enc setBytes:&bits_dn length:4 atIndex:8];
-        [enc dispatchThreadgroups:MTLSizeMake(160, y_tiles, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        if (count >= 16) {
+            enc_qgemm_batch(enc, buf_hc_normed, hc.input_mix_down, buf_hc_lowrank, nil, count, 3);
+            enc_qgemm_batch(enc, buf_hc_lowrank, hc.input_mix_up, buf_dn_qkv, nil, count, 0);
+            [enc setComputePipelineState:pso_hc_up_reduce_epilogue];
+            [enc setBuffer:buf_dn_qkv offset:0 atIndex:0];
+            [enc setBuffer:buf_hc_normed offset:0 atIndex:1];
+            [enc setBuffer:buf_hc_mixed offset:0 atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake(10, count, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        } else {
+            uint32_t bits_dn = (uint32_t)hc.input_mix_down.bits;
+            [enc setComputePipelineState:pso_hc_mix_down_batch];
+            [enc setBuffer:buf_hc_normed offset:0 atIndex:0];
+            [enc setBuffer:hc.input_mix_down.w_buf offset:hc.input_mix_down.w_off atIndex:1];
+            [enc setBuffer:hc.input_mix_down.s_buf offset:hc.input_mix_down.s_off atIndex:2];
+            [enc setBuffer:hc.input_mix_down.b_buf offset:hc.input_mix_down.b_off atIndex:3];
+            [enc setBuffer:hc.hc_norm.buf offset:hc.hc_norm.off atIndex:4];
+            [enc setBuffer:buf_hc_lowrank offset:0 atIndex:5];
+            [enc setBuffer:buf_hc_inj_part offset:0 atIndex:6];
+            [enc setBytes:&count length:4 atIndex:7];
+            [enc setBytes:&bits_dn length:4 atIndex:8];
+            [enc dispatchThreadgroups:MTLSizeMake(160, y_tiles, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-        uint32_t bits_up = (uint32_t)hc.input_mix_up.bits;
-        [enc setComputePipelineState:pso_hc_mix_up_batch];
-        [enc setBuffer:buf_hc_lowrank offset:0 atIndex:0];
-        [enc setBuffer:hc.input_mix_up.w_buf offset:hc.input_mix_up.w_off atIndex:1];
-        [enc setBuffer:hc.input_mix_up.s_buf offset:hc.input_mix_up.s_off atIndex:2];
-        [enc setBuffer:hc.input_mix_up.b_buf offset:hc.input_mix_up.b_off atIndex:3];
-        [enc setBuffer:buf_hc_normed offset:0 atIndex:4];
-        [enc setBuffer:buf_hc_mixed offset:0 atIndex:5];
-        [enc setBytes:&D length:4 atIndex:6];
-        [enc setBytes:&count length:4 atIndex:7];
-        [enc setBytes:&bits_up length:4 atIndex:8];
-        [enc dispatchThreadgroups:MTLSizeMake(D / 8, y_tiles, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            uint32_t bits_up = (uint32_t)hc.input_mix_up.bits;
+            [enc setComputePipelineState:pso_hc_mix_up_batch];
+            [enc setBuffer:buf_hc_lowrank offset:0 atIndex:0];
+            [enc setBuffer:hc.input_mix_up.w_buf offset:hc.input_mix_up.w_off atIndex:1];
+            [enc setBuffer:hc.input_mix_up.s_buf offset:hc.input_mix_up.s_off atIndex:2];
+            [enc setBuffer:hc.input_mix_up.b_buf offset:hc.input_mix_up.b_off atIndex:3];
+            [enc setBuffer:buf_hc_normed offset:0 atIndex:4];
+            [enc setBuffer:buf_hc_mixed offset:0 atIndex:5];
+            [enc setBytes:&D length:4 atIndex:6];
+            [enc setBytes:&count length:4 atIndex:7];
+            [enc setBytes:&bits_up length:4 atIndex:8];
+            [enc dispatchThreadgroups:MTLSizeMake(D / 8, y_tiles, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
 
         // 4. Project ONLY K, V, and QSA Indexer K -> write mtp_fa_state caches!
         const auto& fa = mtp.layer.self_attn;
@@ -1639,10 +1811,14 @@ bool QFlashEngine::init(const std::string& model_dir,
         impl_->pso_hc_up_reduce_epilogue = impl_->make_pso(@"hc_up_reduce_epilogue");
         impl_->pso_qgemm_batch        = impl_->make_pso(@"qgemm_g64_batch");
         impl_->pso_qgemm_prefill_sgmm = impl_->make_pso(@"qgemm_prefill_sgmm");
+        impl_->pso_qgemm_prefill_sgmm64 = impl_->make_pso(@"qgemm_prefill_sgmm64");
         impl_->pso_qgemm_multi4_batch = impl_->make_pso(@"qgemm_multi4_2560_batch");
         impl_->pso_ple_batch          = impl_->make_pso(@"ple_gate_conv_add_batch");
         impl_->pso_dn_conv1d_batch    = impl_->make_pso(@"deltanet_conv1d_batch");
         impl_->pso_dn_rec_batch       = impl_->make_pso(@"deltanet_recurrent_batch");
+        impl_->pso_dn_prefill_prep      = impl_->make_pso(@"deltanet_prefill_prep");
+        impl_->pso_dn_prefill_scan      = impl_->make_pso(@"deltanet_prefill_scan");
+        impl_->pso_dn_prefill_norm_gate = impl_->make_pso(@"deltanet_prefill_norm_gate");
         impl_->pso_attn_prep_q_batch  = impl_->make_pso(@"attn_prep_q_batch");
         impl_->pso_attn_prep_kv_batch = impl_->make_pso(@"attn_prep_kv_batch");
         impl_->pso_qsa_batch          = impl_->make_pso(@"qsa_indexer_batch");
@@ -1656,17 +1832,22 @@ bool QFlashEngine::init(const std::string& model_dir,
         impl_->pso_swiglu_batch          = impl_->make_pso(@"swiglu_batch");
         impl_->pso_moe_group_experts     = impl_->make_pso(@"moe_group_experts");
         impl_->pso_moe_group_experts8    = impl_->make_pso(@"moe_group_experts8");
+        impl_->pso_moe_group_experts16   = impl_->make_pso(@"moe_group_experts16");
         impl_->pso_moe_routed_grouped_gu = impl_->make_pso(@"moe_routed_grouped_gu");
         impl_->pso_moe_routed_grouped_down = impl_->make_pso(@"moe_routed_grouped_down");
         impl_->pso_moe_routed_amx_gu     = impl_->make_pso(@"moe_routed_amx_gu");
         impl_->pso_moe_routed_amx_down   = impl_->make_pso(@"moe_routed_amx_down");
+        impl_->pso_moe_routed_amx16_gu   = impl_->make_pso(@"moe_routed_amx16_gu");
+        impl_->pso_moe_routed_amx16_down = impl_->make_pso(@"moe_routed_amx16_down");
         impl_->pso_moe_reduce_hc_batch   = impl_->make_pso(@"moe_reduce_hc_batch");
         impl_->pso_moe_routed10_gu_batch = impl_->make_pso(@"moe_routed10_gu_batch");
         impl_->pso_moe_down_hc_batch     = impl_->make_pso(@"moe_down_hc_batch");
         impl_->pso_lm_batch_s1_q8     = impl_->make_pso(@"lm_head_argmax_batch_stage1_q8");
         impl_->pso_lm_batch_s2        = impl_->make_pso(@"lm_head_argmax_batch_stage2");
 
-        if (!impl_->pso_lm_batch_s2 || !impl_->pso_dn_rec_batch || !impl_->pso_moe_reduce_hc_batch || !impl_->pso_qsa_top512_batch) return false;
+        if (!impl_->pso_lm_batch_s2 || !impl_->pso_dn_rec_batch || !impl_->pso_dn_prefill_scan ||
+            !impl_->pso_qgemm_prefill_sgmm64 || !impl_->pso_moe_routed_amx16_down ||
+            !impl_->pso_moe_reduce_hc_batch || !impl_->pso_qsa_top512_batch) return false;
 
         if (!impl_->weights.load(model_dir, impl_->device, warm_pages)) return false;
 
@@ -1753,13 +1934,14 @@ bool QFlashEngine::init(const std::string& model_dir,
         impl_->buf_moe_sh_act  = impl_->make_buf((size_t)MAX_BATCH * 640 * sizeof(float));
         impl_->buf_moe_sh_out  = impl_->make_buf((size_t)MAX_BATCH * 2560 * sizeof(float));
         impl_->buf_moe_slot_out= impl_->make_buf((size_t)MAX_BATCH * 10 * 2560 * sizeof(float));
-        impl_->buf_moe_tiles   = impl_->make_buf((size_t)MAX_BATCH * 10 * 72);
+        impl_->buf_moe_tiles   = impl_->make_buf((size_t)MAX_BATCH * 10 * 144);
         impl_->buf_moe_ind_gu  = impl_->make_buf(sizeof(MTLDispatchThreadgroupsIndirectArguments));
         impl_->buf_moe_ind_dn  = impl_->make_buf(sizeof(MTLDispatchThreadgroupsIndirectArguments));
         impl_->buf_moe_dedup   = impl_->make_buf((size_t)((MAX_BATCH + 3) / 4) * sizeof(DedupTile));
 
         uint32_t n_blks_b = ((uint32_t)cfg.vocab_size + 15) / 16;
-        impl_->buf_lm_logits   = impl_->make_buf((size_t)cfg.vocab_size * sizeof(float));
+        impl_->buf_lm_logits       = impl_->make_buf((size_t)cfg.vocab_size * sizeof(float));
+        impl_->buf_lm_logits_batch = impl_->make_buf((size_t)MAX_MTP_M * cfg.vocab_size * sizeof(float));
         impl_->buf_lm_blk_val  = impl_->make_buf((size_t)MAX_MTP_M * n_blks_b * sizeof(float));
         impl_->buf_lm_blk_idx  = impl_->make_buf((size_t)MAX_MTP_M * n_blks_b * sizeof(uint32_t));
         impl_->buf_lm_out_tok  = impl_->make_buf((size_t)MAX_MTP_M * sizeof(uint32_t));
@@ -1809,7 +1991,8 @@ int32_t QFlashEngine::prefill(const std::vector<int32_t>& tokens) {
 }
 
 PrefillResult QFlashEngine::prefill_cached(const std::vector<int32_t>& tokens,
-                                           const std::vector<int>& checkpoint_hints) {
+                                           const std::vector<int>& checkpoint_hints,
+                                           const SamplingParams& sampling) {
     @autoreleasepool {
         PrefillResult res;
         if (tokens.empty()) return res;
@@ -1841,8 +2024,16 @@ PrefillResult QFlashEngine::prefill_cached(const std::vector<int32_t>& tokens,
         }
 
         res.computed_tokens = (int)(total - off);
+        bool do_sample = (sampling.temperature > 0.0f);
         if (total == 1 && off == 0) {
-            res.first_token = step(tokens[0], true, nullptr);
+            if (do_sample) {
+                std::vector<float> logits(impl_->weights.cfg.vocab_size);
+                step(tokens[0], true, logits.data());
+                std::mt19937_64 rng(sampling.seed ? sampling.seed : std::random_device{}());
+                res.first_token = sample_from_logits(logits.data(), impl_->weights.cfg.vocab_size, sampling, rng).token;
+            } else {
+                res.first_token = step(tokens[0], true, nullptr);
+            }
             return res;
         }
 
@@ -1863,7 +2054,8 @@ PrefillResult QFlashEngine::prefill_cached(const std::vector<int32_t>& tokens,
             uint32_t chunk = (uint32_t)(limit - off);
             bool is_last = (off + chunk == total);
             uint32_t chunk_start_pos = (uint32_t)impl_->pos;
-            impl_->run_batch_forward(tokens.data() + off, chunk, chunk_start_pos, is_last ? 1 : 0, false);
+            int lmode = is_last ? (do_sample ? 4 : 1) : 0;
+            impl_->run_batch_forward(tokens.data() + off, chunk, chunk_start_pos, lmode, false);
             impl_->pos += (int)chunk;
             impl_->cached_tokens.insert(impl_->cached_tokens.end(), tokens.begin() + off, tokens.begin() + off + chunk);
 
@@ -1887,7 +2079,15 @@ PrefillResult QFlashEngine::prefill_cached(const std::vector<int32_t>& tokens,
                 std::memcpy(hc, hc + (size_t)(chunk - 1) * 10240, 10240 * sizeof(float));
             }
         }
-        res.first_token = (int32_t)(*(uint32_t*)impl_->buf_lm_out_tok.contents);
+        if (do_sample) {
+            std::mt19937_64 rng(sampling.seed ? sampling.seed : std::random_device{}());
+            res.first_token = sample_from_logits(
+                (const float*)impl_->buf_lm_logits.contents,
+                impl_->weights.cfg.vocab_size,
+                sampling, rng).token;
+        } else {
+            res.first_token = (int32_t)(*(uint32_t*)impl_->buf_lm_out_tok.contents);
+        }
         return res;
     }
 }
@@ -1906,19 +2106,31 @@ MTPStats QFlashEngine::generate_mtp(int32_t first_token,
                                     int mtp_k,
                                     int32_t eos_id,
                                     int32_t im_end_id,
-                                    const std::function<bool(int32_t)>& on_token)
+                                    const std::function<bool(int32_t)>& on_token,
+                                    const SamplingParams& sampling)
 {
     MTPStats stats;
     int32_t cur_tok = first_token;
     int generated = 0;
+    bool do_sample = (sampling.temperature > 0.0f);
+    std::mt19937_64 rng(sampling.seed ? (sampling.seed ^ 0x9E3779B97F4A7C15ULL) : std::random_device{}());
+    std::uniform_real_distribution<float> u01(0.0f, 1.0f);
+    int V = impl_->weights.cfg.vocab_size;
 
     if (mtp_k <= 0 || !impl_->weights.mtp.present) {
+        std::vector<float> logits_buf;
+        if (do_sample) logits_buf.resize((size_t)V);
         while (generated < max_new_tokens) {
-            if (cur_tok == eos_id || cur_tok == im_end_id) break;
-            cur_tok = step(cur_tok, true, nullptr);
+            if (cur_tok == eos_id || cur_tok == im_end_id) { stats.hit_eos = true; break; }
+            if (do_sample) {
+                step(cur_tok, true, logits_buf.data());
+                cur_tok = sample_from_logits(logits_buf.data(), V, sampling, rng).token;
+            } else {
+                cur_tok = step(cur_tok, true, nullptr);
+            }
             generated++;
             stats.total_generated++;
-            if (cur_tok == eos_id || cur_tok == im_end_id) break;
+            if (cur_tok == eos_id || cur_tok == im_end_id) { stats.hit_eos = true; break; }
             if (!on_token(cur_tok)) break;
         }
         return stats;
@@ -1933,15 +2145,25 @@ MTPStats QFlashEngine::generate_mtp(int32_t first_token,
     int dyn_k = mtp_k;
 
     while (generated < max_new_tokens) {
-        if (cur_tok == eos_id || cur_tok == im_end_id) break;
+        if (cur_tok == eos_id || cur_tok == im_end_id) { stats.hit_eos = true; break; }
         int remain = max_new_tokens - generated;
         int K = std::min(dyn_k, std::max(1, remain - 1));
         if (remain == 1) {
             used_single_step = true;
-            cur_tok = step(cur_tok, true, nullptr);
+            if (do_sample) {
+                std::vector<float> logits_buf((size_t)V);
+                step(cur_tok, true, logits_buf.data());
+                cur_tok = sample_from_logits(logits_buf.data(), V, sampling, rng).token;
+            } else {
+                cur_tok = step(cur_tok, true, nullptr);
+            }
             generated++;
             stats.total_generated++;
-            if (cur_tok != eos_id && cur_tok != im_end_id) (void)on_token(cur_tok);
+            if (cur_tok == eos_id || cur_tok == im_end_id) {
+                stats.hit_eos = true;
+            } else {
+                (void)on_token(cur_tok);
+            }
             break;
         }
 
@@ -1963,17 +2185,43 @@ MTPStats QFlashEngine::generate_mtp(int32_t first_token,
         uint32_t M = (uint32_t)(K + 1);
         uint32_t start_pos = (uint32_t)impl_->pos;
         auto tv0 = Clock::now();
-        impl_->run_batch_forward(batch_toks, M, start_pos, 2, true);
+        impl_->run_batch_forward(batch_toks, M, start_pos, do_sample ? 3 : 2, true);
         auto tv1 = Clock::now();
         stats.verify_ms += std::chrono::duration<double, std::milli>(tv1 - tv0).count();
 
-        const uint32_t* preds = (const uint32_t*)impl_->buf_lm_out_tok.contents;
         int accepted = 0;
-        for (int k = 0; k < K; ++k) {
-            if ((int32_t)preds[k] == batch_toks[k + 1]) {
-                accepted++;
-            } else {
-                break;
+        int32_t final_tok = 0;
+        if (!do_sample) {
+            const uint32_t* preds = (const uint32_t*)impl_->buf_lm_out_tok.contents;
+            for (int k = 0; k < K; ++k) {
+                if ((int32_t)preds[k] == batch_toks[k + 1]) {
+                    accepted++;
+                } else {
+                    break;
+                }
+            }
+            final_tok = (int32_t)preds[accepted];
+        } else {
+            // Exact speculative rejection sampling against the target (temperature/top_p/top_k) distribution:
+            // For deterministic draft token d, accept with prob p(d); on reject, sample from p(x | x != d).
+            // Marginal distribution is mathematically identical to sampling directly from p!
+            const float* all_logits = (const float*)impl_->buf_lm_logits_batch.contents;
+            bool rejected = false;
+            for (int k = 0; k < K; ++k) {
+                const float* row = all_logits + (size_t)k * V;
+                int32_t draft_tok = batch_toks[k + 1];
+                SampleOutcome so = sample_from_logits(row, V, sampling, rng, -1, draft_tok);
+                if (so.probe_prob >= 1.0f - 1e-6f || u01(rng) < so.probe_prob) {
+                    accepted++;
+                } else {
+                    final_tok = sample_from_logits(row, V, sampling, rng, draft_tok, -1).token;
+                    rejected = true;
+                    break;
+                }
+            }
+            if (!rejected) {
+                const float* bonus_row = all_logits + (size_t)K * V;
+                final_tok = sample_from_logits(bonus_row, V, sampling, rng).token;
             }
         }
         stats.total_accepted += accepted;
@@ -1988,24 +2236,24 @@ MTPStats QFlashEngine::generate_mtp(int32_t first_token,
         }
         uint32_t keep_steps = (uint32_t)(accepted + 1); // tokens [0..accepted] were valid inputs!
 
-        // 3. Emit accepted draft tokens + the bonus/correction token preds[accepted]
-        bool hit_eos = false;
+        // 3. Emit accepted draft tokens + the bonus/correction token final_tok
+        bool stop_loop = false;
         for (int k = 0; k < accepted; ++k) {
             int32_t t = batch_toks[k + 1];
             generated++;
             stats.total_generated++;
-            if (t == eos_id || t == im_end_id) { hit_eos = true; break; }
-            if (!on_token(t)) { hit_eos = true; break; }
-            if (generated >= max_new_tokens) { hit_eos = true; break; }
+            if (t == eos_id || t == im_end_id) { stats.hit_eos = true; stop_loop = true; break; }
+            if (!on_token(t)) { stop_loop = true; break; }
+            if (generated >= max_new_tokens) { stop_loop = true; break; }
         }
-        int32_t final_tok = (int32_t)preds[accepted];
-        if (!hit_eos) {
+        if (!stop_loop) {
             generated++;
             stats.total_generated++;
             if (final_tok == eos_id || final_tok == im_end_id) {
-                hit_eos = true;
+                stats.hit_eos = true;
+                stop_loop = true;
             } else {
-                if (!on_token(final_tok)) hit_eos = true;
+                if (!on_token(final_tok)) stop_loop = true;
             }
         }
 
@@ -2036,7 +2284,7 @@ MTPStats QFlashEngine::generate_mtp(int32_t first_token,
             std::memcpy(hc, hc + (size_t)accepted * 10240, 10240 * sizeof(float));
         }
         cur_tok = final_tok;
-        if (hit_eos) break;
+        if (stop_loop) break;
     }
     // Also checkpoint end-of-generation state if substantial tokens were generated (accelerates next turn when reasoning is echoed)
     if (!used_single_step && stats.rounds > 0 && generated >= 24 && impl_->pos > 0) {
@@ -2187,7 +2435,9 @@ void QFlashEngine::profile_step(int32_t token_id) {
             [enc setBuffer:impl_->weights.lm_head.b_buf offset:impl_->weights.lm_head.b_off atIndex:3];
             [enc setBuffer:impl_->buf_lm_blk_val offset:0 atIndex:4];
             [enc setBuffer:impl_->buf_lm_blk_idx offset:0 atIndex:5];
+            uint32_t save_l = 0;
             [enc setBytes:&V length:4 atIndex:6]; [enc setBytes:&M length:4 atIndex:7]; [enc setBytes:&n_blks length:4 atIndex:8];
+            [enc setBuffer:impl_->buf_lm_logits_batch offset:0 atIndex:9]; [enc setBytes:&save_l length:4 atIndex:10];
             [enc dispatchThreadgroups:MTLSizeMake(n_blks, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             [enc setComputePipelineState:impl_->pso_lm_batch_s2];
             [enc setBuffer:impl_->buf_lm_blk_val offset:0 atIndex:0];
@@ -2210,8 +2460,8 @@ void QFlashEngine::profile_step(int32_t token_id) {
         fprintf(stderr, "  Sum of GPU kernels:       %6.2f ms\n",
                 b_hc + b_dn_proj + b_dn_rec + b_fa_proj + b_moe_rtr + b_moe_sh + b_moe_rgu + b_moe_dn + b_lm);
 
-        // Also profile M=128 Prefill components!
-        uint32_t P = 128;
+        // Also profile M=512 Prefill components (BM=64 AMX + Splash 384-TG GDN + ExpertTile16)!
+        uint32_t P = 512;
         std::vector<int32_t> ptoks(P);
         for (uint32_t i = 0; i < P; ++i) ptoks[i] = 500 + (int32_t)((i * 37) % 10000);
         impl_->run_batch_forward(ptoks.data(), P, 0, 0, false);
@@ -2228,7 +2478,7 @@ void QFlashEngine::profile_step(int32_t token_id) {
             impl_->enc_qgemm_batch(enc, impl_->buf_dn_out, L0.linear_attn.out_proj, impl_->buf_hc_state, impl_->buf_hc_inj_part, P, 2);
         }) * 36.0;
         double p_dn_rec = time_gpu(^(id<MTLComputeCommandEncoder> enc) {
-            uint32_t C = 10240, ro = 0;
+            uint32_t C = 10240;
             [enc setComputePipelineState:impl_->pso_dn_conv1d_batch];
             [enc setBuffer:impl_->buf_dn_qkv offset:0 atIndex:0];
             [enc setBuffer:impl_->dn_states[0].conv_state offset:0 atIndex:1];
@@ -2236,18 +2486,27 @@ void QFlashEngine::profile_step(int32_t token_id) {
             [enc setBuffer:impl_->buf_dn_conv offset:0 atIndex:3];
             [enc setBytes:&C length:4 atIndex:4]; [enc setBytes:&P length:4 atIndex:5];
             [enc dispatchThreadgroups:MTLSizeMake(C / 256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            [enc setComputePipelineState:impl_->pso_dn_rec_batch];
+            [enc setComputePipelineState:impl_->pso_dn_prefill_prep];
             [enc setBuffer:impl_->buf_dn_conv offset:0 atIndex:0];
+            [enc setBuffer:impl_->buf_dn_a offset:0 atIndex:1];
+            [enc setBuffer:impl_->buf_dn_b offset:0 atIndex:2];
+            [enc setBuffer:L0.linear_attn.A_log.buf offset:L0.linear_attn.A_log.off atIndex:3];
+            [enc setBuffer:L0.linear_attn.dt_bias.buf offset:L0.linear_attn.dt_bias.off atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(16, P, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc setComputePipelineState:impl_->pso_dn_prefill_scan];
+            [enc setBuffer:impl_->buf_dn_conv offset:0 atIndex:0];
+            [enc setBuffer:impl_->buf_dn_a offset:0 atIndex:1];
+            [enc setBuffer:impl_->buf_dn_b offset:0 atIndex:2];
+            [enc setBuffer:impl_->dn_states[0].ssm_state offset:0 atIndex:3];
+            [enc setBuffer:impl_->buf_dn_out offset:0 atIndex:4];
+            [enc setBytes:&P length:4 atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(48 * 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc setComputePipelineState:impl_->pso_dn_prefill_norm_gate];
+            [enc setBuffer:impl_->buf_dn_out offset:0 atIndex:0];
             [enc setBuffer:impl_->buf_dn_z offset:0 atIndex:1];
-            [enc setBuffer:impl_->buf_dn_a offset:0 atIndex:2];
-            [enc setBuffer:impl_->buf_dn_b offset:0 atIndex:3];
-            [enc setBuffer:L0.linear_attn.A_log.buf offset:L0.linear_attn.A_log.off atIndex:4];
-            [enc setBuffer:L0.linear_attn.dt_bias.buf offset:L0.linear_attn.dt_bias.off atIndex:5];
-            [enc setBuffer:L0.linear_attn.norm_weight.buf offset:L0.linear_attn.norm_weight.off atIndex:6];
-            [enc setBuffer:impl_->dn_states[0].ssm_state offset:0 atIndex:7];
-            [enc setBuffer:impl_->buf_dn_out offset:0 atIndex:8];
-            [enc setBytes:&eps length:4 atIndex:9]; [enc setBytes:&P length:4 atIndex:10]; [enc setBytes:&ro length:4 atIndex:11];
-            [enc dispatchThreadgroups:MTLSizeMake(48, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc setBuffer:L0.linear_attn.norm_weight.buf offset:L0.linear_attn.norm_weight.off atIndex:2];
+            [enc setBytes:&eps length:4 atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(48, P, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         }) * 36.0;
         double p_fa_proj = time_gpu(^(id<MTLComputeCommandEncoder> enc) {
             impl_->enc_multi4_batch(enc, impl_->buf_hc_mixed,
@@ -2268,14 +2527,14 @@ void QFlashEngine::profile_step(int32_t token_id) {
             impl_->enc_qgemm_batch(enc, impl_->buf_moe_sh_act, L0.mlp.shared_down, impl_->buf_moe_sh_out, nil, P, 0);
         }) * 48.0;
         double p_moe_grp_gu = time_gpu(^(id<MTLComputeCommandEncoder> enc) {
-            [enc setComputePipelineState:impl_->pso_moe_group_experts8];
+            [enc setComputePipelineState:impl_->pso_moe_group_experts16];
             [enc setBuffer:impl_->buf_moe_top_idx offset:0 atIndex:0];
             [enc setBuffer:impl_->buf_moe_tiles   offset:0 atIndex:1];
             [enc setBuffer:impl_->buf_moe_ind_gu  offset:0 atIndex:2];
             [enc setBuffer:impl_->buf_moe_ind_dn  offset:0 atIndex:3];
             [enc setBytes:&P length:4 atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            [enc setComputePipelineState:impl_->pso_moe_routed_amx_gu];
+            [enc setComputePipelineState:impl_->pso_moe_routed_amx16_gu];
             [enc setBuffer:impl_->buf_hc_mixed offset:0 atIndex:0];
             [enc setBuffer:impl_->buf_moe_tiles offset:0 atIndex:1];
             [enc setBuffer:L0.mlp.switch_gate.w_buf offset:L0.mlp.switch_gate.w_off atIndex:2];
@@ -2288,7 +2547,7 @@ void QFlashEngine::profile_step(int32_t token_id) {
             [enc dispatchThreadgroupsWithIndirectBuffer:impl_->buf_moe_ind_gu indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         }) * 48.0;
         double p_moe_grp_dn = time_gpu(^(id<MTLComputeCommandEncoder> enc) {
-            [enc setComputePipelineState:impl_->pso_moe_routed_amx_down];
+            [enc setComputePipelineState:impl_->pso_moe_routed_amx16_down];
             [enc setBuffer:impl_->buf_moe_act offset:0 atIndex:0];
             [enc setBuffer:impl_->buf_moe_tiles offset:0 atIndex:1];
             [enc setBuffer:impl_->buf_moe_top_w offset:0 atIndex:2];
@@ -2306,17 +2565,16 @@ void QFlashEngine::profile_step(int32_t token_id) {
             [enc dispatchThreadgroups:MTLSizeMake(10, P, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         }) * 48.0;
         uint32_t num_tiles = ((const uint32_t*)impl_->buf_moe_ind_gu.contents)[1];
-        fprintf(stderr, "\n=== PREFILL M=128 PROFILE (num_tiles=%u vs 1280 ungrouped, x48) ===\n", num_tiles);
-        fprintf(stderr, "  HC Pre-Mix M=128 (x97):     %6.2f ms\n", p_hc);
-        fprintf(stderr, "  DeltaNet Projs M=128 (x36): %6.2f ms\n", p_dn_proj);
-        fprintf(stderr, "  DeltaNet Rec M=128 (x36):   %6.2f ms\n", p_dn_rec);
-        fprintf(stderr, "  FullAttn Projs M=128 (x12): %6.2f ms\n", p_fa_proj);
-        fprintf(stderr, "  MoE Shared AMX M=128 (x48): %6.2f ms\n", p_moe_sh);
-        fprintf(stderr, "  MoE Grouped GU M=128 (x48): %6.2f ms\n", p_moe_grp_gu);
-        fprintf(stderr, "  MoE Grouped DN M=128 (x48): %6.2f ms\n", p_moe_grp_dn);
-        fprintf(stderr, "  Sum of GPU kernels (M=128): %6.2f ms (%.1f tok/s)\n",
-                p_hc + p_dn_proj + p_dn_rec + p_fa_proj + p_moe_sh + p_moe_grp_gu + p_moe_grp_dn,
-                128000.0 / (p_hc + p_dn_proj + p_dn_rec + p_fa_proj + p_moe_sh + p_moe_grp_gu + p_moe_grp_dn));
+        double p_sum = p_hc + p_dn_proj + p_dn_rec + p_fa_proj + p_moe_sh + p_moe_grp_gu + p_moe_grp_dn;
+        fprintf(stderr, "\n=== PREFILL M=%u PROFILE (num_tiles=%u vs %u ungrouped, x48) ===\n", P, num_tiles, P * 10u);
+        fprintf(stderr, "  HC Pre-Mix M=%u (x97):     %6.2f ms\n", P, p_hc);
+        fprintf(stderr, "  DeltaNet Projs M=%u (x36): %6.2f ms\n", P, p_dn_proj);
+        fprintf(stderr, "  DeltaNet Rec M=%u (x36):   %6.2f ms\n", P, p_dn_rec);
+        fprintf(stderr, "  FullAttn Projs M=%u (x12): %6.2f ms\n", P, p_fa_proj);
+        fprintf(stderr, "  MoE Shared AMX M=%u (x48): %6.2f ms\n", P, p_moe_sh);
+        fprintf(stderr, "  MoE Grouped GU M=%u (x48): %6.2f ms\n", P, p_moe_grp_gu);
+        fprintf(stderr, "  MoE Grouped DN M=%u (x48): %6.2f ms\n", P, p_moe_grp_dn);
+        fprintf(stderr, "  Sum of GPU kernels (M=%u): %6.2f ms (%.1f tok/s)\n", P, p_sum, (double)P * 1000.0 / p_sum);
         reset_state();
         (void)token_id;
     }

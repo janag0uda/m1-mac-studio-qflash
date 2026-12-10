@@ -8,11 +8,19 @@
 
 namespace qflash {
 
+struct SamplingParams {
+    float temperature = 0.0f; // <= 0 -> zero-overhead greedy GPU argmax
+    float top_p = 1.0f;
+    int top_k = 0;            // <= 0 -> disabled
+    uint64_t seed = 0;        // 0 -> non-deterministic random seed
+};
+
 struct MTPStats {
     int rounds = 0;
     int total_drafted = 0;
     int total_accepted = 0;
     int total_generated = 0;
+    bool hit_eos = false;
     double draft_ms = 0.0;
     double verify_ms = 0.0;
     double rollback_ms = 0.0;
@@ -49,7 +57,8 @@ public:
     // checkpoint_hints: optional ascending token positions (e.g. system+tools end, last turn end)
     // where lightweight recurrent checkpoints (~112 MB) should be saved for future turns.
     PrefillResult prefill_cached(const std::vector<int32_t>& tokens,
-                                 const std::vector<int>& checkpoint_hints = {});
+                                 const std::vector<int>& checkpoint_hints = {},
+                                 const SamplingParams& sampling = {});
 
     // Generate up to max_new_tokens using lossless MTP speculative decoding (mtp_k = 0 disables MTP)
     // Calls on_token(tok_id) for each newly generated token; returns false from callback to stop early.
@@ -58,7 +67,8 @@ public:
                           int mtp_k,
                           int32_t eos_id,
                           int32_t im_end_id,
-                          const std::function<bool(int32_t)>& on_token);
+                          const std::function<bool(int32_t)>& on_token,
+                          const SamplingParams& sampling = {});
 
     // Detailed GPU per-component timing breakdown for 1 decode step
     void profile_step(int32_t token_id);
